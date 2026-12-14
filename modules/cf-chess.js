@@ -982,11 +982,6 @@ var ChessRoom = class {
           }
           if (!rid) rid = this.ctx.id.toString().split("-").pop();
           await this.initRoom(rid);
-          try {
-            this.disconnected = await this.ctx.storage.get("disconnected") || {};
-          } catch (e) {
-            this.disconnected = {};
-          }
         })();
       }
       try {
@@ -995,7 +990,36 @@ var ChessRoom = class {
         this._roomReady = null;
       }
     }
+    if (!this._disconnectedReady) {
+      this._disconnectedReady = (async () => {
+        try {
+          const _d = await this.ctx.storage.get("disconnected");
+          if (_d && typeof _d === "object") {
+            for (const _k of Object.keys(_d)) {
+              if (this.disconnected[_k] === void 0 && typeof _d[_k] === "number") this.disconnected[_k] = _d[_k];
+            }
+          }
+        } catch (e) {
+        }
+      })();
+    }
+    try {
+      await this._disconnectedReady;
+    } catch (e) {
+    }
     this._syncSockets();
+    if (this.room && !this.room.gameOver) {
+      for (const _c of ["red", "black"]) {
+        const _t = this.disconnected[_c];
+        if (!_t) continue;
+        for (const _p of this.room.players.values()) {
+          if (_p.color === _c && _p.assignedAt && _p.assignedAt > _t) {
+            delete this.disconnected[_c];
+            break;
+          }
+        }
+      }
+    }
   }
   async webSocketMessage(ws, message) {
     const socketData = this._att(ws);
@@ -1561,12 +1585,7 @@ var ChessRoom = class {
       if (!this.room) return;
       this.broadcastToOpponent(ws, JSON.stringify({ event: "undo_rejected", data: {} }));
     } else if (eventName === "reconnect_room") {
-      if (!this.room) {
-        try {
-          await this.initRoom(this.room.id);
-        } catch (e2) {
-        }
-      }
+      await this._ensureLive();
       if (!this.room) return;
       try {
         const enriched = await this._enrichSeatNames();
