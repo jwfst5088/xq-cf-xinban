@@ -79,3 +79,10 @@ x.696919.xyz 是**两层架构**：
 - 断线看门狗 + 恢复钩子（D/E 补丁）。
 - 房间号残留：服务端 `_saveRoomState` gameOver→DELETE + leave_room 无条件删。
 - 前端 cookie 兜底（从零新增 6 处）。
+
+## 六、关键修复记录（2026-12-14）
+
+- **联机断线冷启动丢标记（卡死根因）**：DO 冷启动后 `_ensureLive()` 的 `disconnected` 恢复写在 `if (!this.room)` 里，而 `fetch /ws` 已先 `initRoom` 建好 room，恢复分支永远进不去 → 断线标记丢失，`alarm` 兜底又把断线起点改成当前时间，倒计时被反复清零、180 秒判负永不触发。改法：恢复移出该分支，用一次性 `_disconnectedReady` promise 只补缺不覆盖；`_syncSockets()` 后仅对 `assignedAt > disconnected[color]`（断线之后才连上）的座位清标记，半开连接不误清。
+- **`reconnect_room` 空房静默失败**：`await this.initRoom(this.room.id)` 在 `this.room` 为 null 时必抛 TypeError，被空 catch 吞掉后静默返回 → 改为 `await this._ensureLive(); if (!this.room) return;`。
+- 仅改 `modules/cf-chess.js` 两处（`_ensureLive` + `reconnect_room`），前端/资产/D1 schema/绑定零改动。线上 worker `c5969ace`（回滚 `8d2a93e0`），仓库 commit `32933a1a`。
+- 验证：mock 回归 14 项（含半开连接不误清、185s 判负、并发不覆盖）+ 真实浏览器断链 20s 恢复与 180s 判负（`game_over reason=disconnect_timeout`）；三方对账一致。
