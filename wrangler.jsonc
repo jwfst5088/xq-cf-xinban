@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "cf-chess",
-  "main": "index.js",
+  "main": "modules/cf-chess.js",
   "compatibility_date": "2024-01-01",
   "assets": {
     "directory": "dist",
