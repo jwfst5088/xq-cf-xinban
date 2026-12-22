@@ -630,7 +630,7 @@ async function loadPikafishNnue() {
   var parts = [];
   var totalStart = Date.now();
   for (var i = 0; i < 3; i++) {
-    var url = '/pikafish.nnue.part' + i + '?v=' + Date.now();
+    var url = '/pikafish.nnue.part' + i + '?v=3';
     if (Date.now() - totalStart > WASM_TOTAL_TIMEOUT) {
       throw new Error('Total NNUE loading timeout');
     }
