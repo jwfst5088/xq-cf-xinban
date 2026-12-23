@@ -626,10 +626,9 @@ async function loadPikafishNnue() {
     console.log('[Pikafish] Cached NNUE size mismatch (' + cached.byteLength + ' bytes), re-downloading...');
   }
 
-  console.log('[Pikafish] Downloading NNUE ZSTD parts (sequential)...');
-  var parts = [];
+  console.log('[Pikafish] Downloading NNUE ZSTD parts (parallel)...');
   var totalStart = Date.now();
-  for (var i = 0; i < 3; i++) {
+  var parts = await Promise.all([0, 1, 2].map(async function(i) {
     var url = '/pikafish.nnue.part' + i + '?v=3';
     if (Date.now() - totalStart > WASM_TOTAL_TIMEOUT) {
       throw new Error('Total NNUE loading timeout');
@@ -653,9 +652,9 @@ async function loadPikafishNnue() {
       }
     }
     if (!part) throw new Error('Failed to load ' + url + ': ' + (lastErr ? lastErr.message : 'unknown'));
-    parts.push(part);
     console.log('[Pikafish] NNUE part ' + i + ' loaded, size:', part.byteLength);
-  }
+    return part;
+  }));
 
   var totalSize = 0;
   for (var i = 0; i < parts.length; i++) { totalSize += parts[i].byteLength; }
