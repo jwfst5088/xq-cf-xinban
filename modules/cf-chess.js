@@ -713,6 +713,11 @@ function broadcastOnlineCount() {
 __name(broadcastOnlineCount, "broadcastOnlineCount");
 __name2(broadcastOnlineCount, "broadcastOnlineCount");
 __name22(broadcastOnlineCount, "broadcastOnlineCount");
+// 手机端切换浏览器时后台 WebSocket 会被系统瞬时关闭（远短于心跳超时）。
+// 给断线一个 12 秒宽限：期间仍视为在线，不写 disconnected、不广播 player_disconnected，
+// presence / clock / snapshot / 计时 / 座位接管全部保持在线语义；重连则取消宽限，
+// 超期由 alarm 统一落盘并广播离线，180 秒判负也从真正离线时刻起算。
+var OFFLINE_GRACE_MS = 12 * 1e3;
 var ChessRoom = class {
   static {
     __name(this, "ChessRoom");
@@ -728,6 +733,7 @@ var ChessRoom = class {
     this.env = env;
     this.room = null;
     this.disconnected = {};
+    this._disconnectGrace = {};
     this._cleanupTimer = null;
     try {
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"event":"ping"}', '{"event":"pong"}'));
@@ -913,6 +919,56 @@ var ChessRoom = class {
     }
     return s;
   }
+  _hasLiveSeat(color) {
+    try {
+      for (const x of this.ctx.getWebSockets()) {
+        if (x.readyState !== 1) continue;
+        const a = this._att(x);
+        if (a && a.color === color && !a.replaced) return true;
+      }
+    } catch (e) {
+    }
+    return false;
+  }
+  _clearDisconnectGrace(color) {
+    if (this._disconnectGrace) delete this._disconnectGrace[color];
+  }
+  _clearAllDisconnectGrace() {
+    this._disconnectGrace = {};
+  }
+  _scheduleDisconnectGrace(color, deadWs) {
+    if (!color || !this.room || this.room.gameOver) return;
+    if (this.disconnected[color]) return;
+    if (this._hasLiveSeat(color)) {
+      this._clearDisconnectGrace(color);
+      return;
+    }
+    if (!this._disconnectGrace) this._disconnectGrace = {};
+    if (!this._disconnectGrace[color]) {
+      this._disconnectGrace[color] = { deadline: Date.now() + OFFLINE_GRACE_MS, deadWs };
+    }
+    try {
+      this.ctx.waitUntil(this._scheduleAlarm());
+    } catch (e) {
+    }
+  }
+  async _flushDisconnectGrace(color, deadWs) {
+    this._clearDisconnectGrace(color);
+    if (!this.room || this.room.gameOver) return;
+    if (this.disconnected[color]) return;
+    if (this._hasLiveSeat(color)) return;
+    this.disconnected[color] = Date.now();
+    try {
+      await this.ctx.storage.put("disconnected", this.disconnected);
+    } catch (e) {
+    }
+    this.broadcastToOpponent(deadWs, JSON.stringify({ event: "player_disconnected", data: { color } }));
+    this.ctx.waitUntil(this._saveRoomState());
+    try {
+      await this._scheduleAlarm();
+    } catch (e) {
+    }
+  }
   _syncSockets() {
     if (!this.room) return;
     const live = /* @__PURE__ */ new Set();
@@ -949,21 +1005,7 @@ var ChessRoom = class {
         } catch (eLH) {
         }
         if (lost && lost.color && !lostAtt.replaced && !liveHolder && !this.room.gameOver && !this.disconnected[lost.color]) {
-          this.disconnected[lost.color] = Date.now();
-          try {
-            this.broadcastToOpponent(pws, JSON.stringify({ event: "player_disconnected", data: { color: lost.color } }));
-          } catch (ePD) {
-          }
-          this.ctx.waitUntil((async () => {
-            try {
-              await this.ctx.storage.put("disconnected", this.disconnected);
-            } catch (e) {
-            }
-            try {
-              await this._scheduleAlarm();
-            } catch (e) {
-            }
-          })());
+          this._scheduleDisconnectGrace(lost.color, pws);
         }
       }
     }
@@ -1112,6 +1154,7 @@ var ChessRoom = class {
         this.room.seatIdentity = {};
         this.room.gameStarted = false;
         this.disconnected = {};
+        this._clearAllDisconnectGrace();
         try {
           await this.ctx.storage.delete("teardownAt");
         } catch (e) {
@@ -1189,13 +1232,17 @@ var ChessRoom = class {
         return;
       }
       if (this.room.players.size === 0) {
-        if (!(payload && payload.via === "match")) {
+        // 手机切浏览器时房主 WS 瞬时关闭会进入 12 秒离线宽限，房间并未解散；
+        // 此时对手加入应按首位玩家落座，不能误报"房间不存在或已解散"。
+        const _gracePending = !!(this._disconnectGrace && Object.keys(this._disconnectGrace).length > 0);
+        if (!(payload && payload.via === "match") && !_gracePending) {
           try {
             ws.send(JSON.stringify({ event: "room_error", data: { msg: "\u623F\u95F4\u4E0D\u5B58\u5728\u6216\u5DF2\u89E3\u6563" } }));
           } catch (eRoomErr) {
           }
           return;
         }
+        if (_gracePending) this._clearAllDisconnectGrace();
         const firstPid = Math.random().toString(36).slice(2) + Date.now().toString(36);
         const firstColor = "red";
         if (!this.room.playerTokens) this.room.playerTokens = {};
@@ -1684,6 +1731,7 @@ var ChessRoom = class {
         ws.send(JSON.stringify({ event: "error", data: "\u65E0\u6CD5\u91CD\u8FDE" }));
         return;
       }
+      this._clearDisconnectGrace(color);
       if (this.disconnected[color]) delete this.disconnected[color];
       try {
         await this.ctx.storage.put("disconnected", this.disconnected);
@@ -1809,6 +1857,7 @@ var ChessRoom = class {
       this.ctx.waitUntil(this._regUpdate(null));
       this.room = null;
       this.disconnected = {};
+      this._clearAllDisconnectGrace();
       try {
         this.ctx.storage.delete("regKAOn").catch(() => {
         });
@@ -1850,6 +1899,7 @@ var ChessRoom = class {
         this._cleanupTimer = null;
       }
       this.disconnected = {};
+      this._clearAllDisconnectGrace();
       room.players.delete(ws);
       for (const [pws] of room.players) {
         try {
@@ -1917,15 +1967,23 @@ var ChessRoom = class {
       }
     } catch (eG) {
     }
-    if (_otherLive) return;
-    this.room.players.delete(ws);
-    this.disconnected[socketData.color] = Date.now();
-    try {
-      await this.ctx.storage.put("disconnected", this.disconnected);
-    } catch (e) {
+    if (_otherLive) {
+      this._clearDisconnectGrace(socketData.color);
+      return;
     }
-    this.broadcastToOpponent(ws, JSON.stringify({ event: "player_disconnected", data: { color: socketData.color } }));
-    this.ctx.waitUntil(this._saveRoomState());
+    this.room.players.delete(ws);
+    if (this.disconnected[socketData.color]) {
+      this._clearDisconnectGrace(socketData.color);
+      this.disconnected[socketData.color] = Date.now();
+      try {
+        await this.ctx.storage.put("disconnected", this.disconnected);
+      } catch (e) {
+      }
+      this.broadcastToOpponent(ws, JSON.stringify({ event: "player_disconnected", data: { color: socketData.color } }));
+      this.ctx.waitUntil(this._saveRoomState());
+    } else {
+      this._scheduleDisconnectGrace(socketData.color, ws);
+    }
     try {
       await this._scheduleAlarm();
     } catch (e) {
@@ -1933,6 +1991,7 @@ var ChessRoom = class {
   }
   async _doForfeit(color, now) {
     this._diag("forfeit", String(color), this.room ? ("mv=" + this.room.moveHistory.length) : "");
+    this._clearAllDisconnectGrace();
     this.room.gameOver = true;
     this.room._gameEndedAt = now;
     this.room.winner = color === "red" ? "black" : "red";
@@ -1979,11 +2038,15 @@ var ChessRoom = class {
     } catch (e) {
     }
     const now = Date.now();
+    for (const _gc of ["red", "black"]) {
+      const _g = this._disconnectGrace && this._disconnectGrace[_gc];
+      if (_g && now >= _g.deadline) await this._flushDisconnectGrace(_gc, _g.deadWs);
+    }
     if (this.room) {
       if (!this.room.gameOver) {
         for (const _mc of ["red", "black"]) {
           const _hasHolder = [...this.room.players.values()].some((p) => p.color === _mc);
-          if (!_hasHolder && !this.disconnected[_mc] && this.room.moveHistory && this.room.moveHistory.length > 0) {
+          if (!_hasHolder && !this.disconnected[_mc] && !(this._disconnectGrace && this._disconnectGrace[_mc]) && this.room.moveHistory && this.room.moveHistory.length > 0) {
             this.disconnected[_mc] = Date.now();
             try {
               await this.ctx.storage.put("disconnected", this.disconnected);
@@ -2025,7 +2088,7 @@ var ChessRoom = class {
         }
         if (hb) {
           for (const color of ["red", "black"]) {
-            if (hb[color] && now - hb[color] > 105e3 && !this.disconnected[color]) {
+            if (hb[color] && now - hb[color] > 105e3 && !this.disconnected[color] && !(this._disconnectGrace && this._disconnectGrace[color])) {
               let deadWs = null;
               try {
                 for (const p of this.room.players.keys()) {
@@ -2065,6 +2128,7 @@ var ChessRoom = class {
       if (!this.room.gameOver && this.room._turnDeadline && now >= this.room._turnDeadline) {
         const loser = this.room.currentTurn;
         const winner2 = loser === "red" ? "black" : "red";
+        this._clearAllDisconnectGrace();
         this.room.gameOver = true;
         this.room._gameEndedAt = now;
         this.room.winner = winner2;
@@ -2116,6 +2180,7 @@ var ChessRoom = class {
         }
         this.room = null;
         this.disconnected = {};
+        this._clearAllDisconnectGrace();
         try {
           for (const x of this.ctx.getWebSockets()) {
             try {
@@ -2155,6 +2220,12 @@ var ChessRoom = class {
       let next = Infinity;
       let stale = false;
       if (this.room && !this.room.gameOver && this.room._turnDeadline) next = Math.min(next, this.room._turnDeadline);
+      if (this._disconnectGrace) for (const c of ["red", "black"]) {
+        const g = this._disconnectGrace[c];
+        if (!g) continue;
+        if (g.deadline > now) next = Math.min(next, g.deadline);
+        else next = Math.min(next, now + 1e3);
+      }
       for (const c of ["red", "black"]) if (this.disconnected[c]) {
         const _dDl = this.disconnected[c] + 183e3;
         if (_dDl > now) next = Math.min(next, _dDl);
